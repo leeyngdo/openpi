@@ -17,6 +17,7 @@ import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
+import openpi.policies.agibot_g1_policy as agibot_g1_policy
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
@@ -459,6 +460,73 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotAgibotG1DataConfig(DataConfigFactory):
+    """Data config for the AgiBot G1 (GenieSim) LeRobot dataset.
+
+    The dataset stores a 190-dim ``observation.state`` and a 36-dim ``action``.
+    We repack the relevant cameras + raw state/action into a common format,
+    then ``AgibotG1Inputs`` selects the joint-space subset (see
+    ``agibot_g1_policy.DEFAULT_STATE_INDICES`` / ``DEFAULT_ACTION_INDICES``).
+    """
+
+    # If true, convert joint dims to deltas vs the first state in each action
+    # chunk. Effector and head/waist dims stay absolute. Disabled by default
+    # since the dataset already contains target joint positions.
+    use_delta_joint_actions: bool = False
+    default_prompt: str | None = None
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        episode_subtasks = agibot_g1_policy.load_episode_subtasks(self.repo_id)
+
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/state": "observation.state",
+                        "observation/image/top_head": "observation.images.top_head",
+                        "observation/image/hand_left": "observation.images.hand_left",
+                        "observation/image/hand_right": "observation.images.hand_right",
+                        "actions": "action",
+                        "episode_index": "episode_index",
+                        "frame_index": "frame_index",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[
+                agibot_g1_policy.AgibotG1SubTaskPrompt(episode_subtasks=episode_subtasks),
+                agibot_g1_policy.SelectActionIndices(),
+                agibot_g1_policy.AgibotG1Inputs(model_type=model_config.model_type),
+            ],
+            outputs=[agibot_g1_policy.AgibotG1Outputs()],
+        )
+
+        if self.use_delta_joint_actions:
+            # Layout matches DEFAULT_ACTION_INDICES: [joints(14), grippers(2)].
+            # Joints become deltas, grippers stay absolute.
+            delta_action_mask = _transforms.make_bool_mask(14, -2)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            # The dataset's action column is named "action" (singular). LeRobot's
+            # delta_timestamps lookup uses this key directly.
+            action_sequence_keys=("action",),
         )
 
 
@@ -914,6 +982,62 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
         num_train_steps=20_000,
+        batch_size=32,
+    ),
+    #
+    # AgiBot G1 (GenieSim) pi0.5 fine-tuning config.
+    #
+    # The dataset must be reachable via the LeRobot loader: place (or symlink)
+    # the dataset at  $HF_LEROBOT_HOME/agibot_g1/place_object_into_box_color
+    # so that ``LeRobotDataset(repo_id="agibot_g1/place_object_into_box_color")``
+    # resolves to the dataset root (the directory containing
+    # ``meta/`` ``data/`` ``videos/``).
+    TrainConfig(
+        name="pi05_agibot_g1",
+        project_name="openpi_agibotg1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotAgibotG1DataConfig(
+            repo_id="agibot_g1/place_object_into_box_color",
+            base_config=DataConfig(prompt_from_task=False),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # For PyTorch training, point this at a converted pi05_base checkpoint
+        # produced by examples/convert_jax_model_to_pytorch.py. Leave as None to
+        # use the JAX entrypoint (scripts/train.py) instead.
+        pytorch_weight_path=None,
+        num_train_steps=30_000,
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+    ),
+    TrainConfig(
+        name="pi05_agibot_g1_low_mem_finetune",
+        project_name="openpi_agibotg1",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=16,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotAgibotG1DataConfig(
+            repo_id="agibot_g1/place_object_into_box_color",
+            base_config=DataConfig(prompt_from_task=False),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=16,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        num_train_steps=30_000,
         batch_size=32,
     ),
     #

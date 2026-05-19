@@ -31,6 +31,10 @@ import platform
 import shutil
 import time
 
+import enum
+import pathlib
+from typing import Any
+
 import jax
 import numpy as np
 import safetensors.torch
@@ -38,7 +42,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.parallel
 import tqdm
-import wandb
+
+# Drop-in replacement: log to Krafton MLOps Tracker via wandb-compatible API.
+import mlops_tracker as wandb
 
 import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
@@ -69,6 +75,23 @@ def init_logging():
         logger.handlers[0].setFormatter(formatter)
 
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively coerce values into JSON-serializable form for tracker config logging."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, pathlib.Path):
+        return str(obj)
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _json_safe(dataclasses.asdict(obj))
+    return repr(obj)
+
+
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = True):
     """Initialize wandb logging."""
     if not enabled:
@@ -85,7 +108,7 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
     else:
         wandb.init(
             name=config.exp_name,
-            config=dataclasses.asdict(config),
+            config=_json_safe(dataclasses.asdict(config)),
             project=config.project_name,
         )
         (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)

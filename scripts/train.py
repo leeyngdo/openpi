@@ -1,6 +1,8 @@
 import dataclasses
+import enum
 import functools
 import logging
+import pathlib
 import platform
 from typing import Any
 
@@ -14,7 +16,9 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import tqdm_loggable.auto as tqdm
-import wandb
+
+# Drop-in replacement: log to Krafton MLOps Tracker via wandb-compatible API.
+import mlops_tracker as wandb
 
 import openpi.models.model as _model
 import openpi.shared.array_typing as at
@@ -47,6 +51,28 @@ def init_logging():
     logger.handlers[0].setFormatter(formatter)
 
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively coerce a value into JSON-serializable form.
+
+    TrainConfig fields like ``freeze_filter`` default to ``nnx.Nothing`` and
+    other internal sentinels that strict JSON encoders reject; fall back to
+    ``repr`` so the tracker can record the config without crashing.
+    """
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, pathlib.Path):
+        return str(obj)
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _json_safe(dataclasses.asdict(obj))
+    return repr(obj)
+
+
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = False, enabled: bool = True):
     if not enabled:
         wandb.init(mode="disabled")
@@ -61,7 +87,7 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
     else:
         wandb.init(
             name=config.exp_name,
-            config=dataclasses.asdict(config),
+            config=_json_safe(dataclasses.asdict(config)),
             project=config.project_name,
         )
         (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
@@ -265,7 +291,8 @@ def main(config: _config.TrainConfig):
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
             pbar.write(f"Step {step}: {info_str}")
-            wandb.log(reduced_info, step=step)
+            # mlops_tracker is strict about scalar types; coerce numpy 0-d arrays to float.
+            wandb.log({k: float(v) for k, v in reduced_info.items()}, step=step)
             infos = []
         batch = next(data_iter)
 
