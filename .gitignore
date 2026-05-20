@@ -169,3 +169,4 @@ cython_debug/
 
 # mlops_tracker SDK local cache (latest-run pointer etc.)
 .mlops_tracker/
+krafton-gr00t-n1.6/
